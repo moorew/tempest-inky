@@ -1,0 +1,62 @@
+#!/bin/sh
+# netplan-guard: bring Wi-Fi back after a power cut.
+#
+# Raspberry Pi OS keeps the Wi-Fi network in /etc/netplan/90-NM-*.yaml or
+# /etc/NetworkManager/system-connections/*.nmconnection. NetworkManager
+# rewrites these from time to time, and if the power goes in the minute or
+# two before the write reaches the SD card, the file is left empty. The Pi
+# then boots with no saved network and never tries to join Wi-Fi again;
+# rebooting does not help.
+#
+# This runs at every boot, before NetworkManager starts:
+#   1. Deletes any empty network file.
+#   2. If no network settings are left at all, restores the last good copy
+#      from /var/backups/netplan.
+#   3. Refreshes that backup from the current, non-empty files.
+# It only restores when nothing is left, so it never fights NetworkManager
+# moving a connection from netplan to its own keyfile format.
+
+changed=0
+
+has_cfg() {
+    for f in /etc/netplan/*.yaml /etc/NetworkManager/system-connections/*.nmconnection; do
+        [ -s "$f" ] && return 0
+    done
+    return 1
+}
+
+for f in /etc/netplan/*.yaml /etc/NetworkManager/system-connections/*.nmconnection; do
+    if [ -e "$f" ] && [ ! -s "$f" ]; then
+        rm -f -- "$f"
+        changed=1
+        logger -t netplan-guard "removed empty $f"
+    fi
+done
+
+if ! has_cfg; then
+    for b in /var/backups/netplan/np/*.yaml; do
+        [ -s "$b" ] && cp -p "$b" /etc/netplan/ && changed=1 && logger -t netplan-guard "restored netplan ${b##*/}"
+    done
+    for b in /var/backups/netplan/nm/*.nmconnection; do
+        [ -s "$b" ] && cp -p "$b" /etc/NetworkManager/system-connections/ && changed=1 && logger -t netplan-guard "restored keyfile ${b##*/}"
+    done
+fi
+
+[ "$changed" = 1 ] && command -v netplan >/dev/null && netplan generate
+
+if has_cfg; then
+    rm -rf /var/backups/netplan.new
+    mkdir -p /var/backups/netplan.new/np /var/backups/netplan.new/nm
+    for f in /etc/netplan/*.yaml; do
+        [ -s "$f" ] && cp -p "$f" /var/backups/netplan.new/np/
+    done
+    for f in /etc/NetworkManager/system-connections/*.nmconnection; do
+        [ -s "$f" ] && cp -p "$f" /var/backups/netplan.new/nm/
+    done
+    sync
+    rm -rf /var/backups/netplan
+    mv /var/backups/netplan.new /var/backups/netplan
+fi
+
+sync
+exit 0
