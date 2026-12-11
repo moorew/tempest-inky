@@ -230,6 +230,7 @@ The installer will:
 - Create a self-contained Python virtual environment
 - Prompt you for your Station ID and API token, saved as `~/secrets.py`
 - Install a **systemd timer** that refreshes the display on an adaptive schedule
+- Install **netplan-guard**, which brings Wi-Fi back by itself if a power cut wipes the saved network (see [Wi-Fi gone after a power cut](#wi-fi-gone-after-a-power-cut))
 
 ### 5. Reboot
 
@@ -253,6 +254,7 @@ The display will update automatically ~2 minutes after boot, then every 15 minut
 | **API retry** | Up to 3 attempts with exponential backoff on failure |
 | **Logging** | systemd journal (RAM-backed; no extra SD card wear) |
 | **Hang protection** | systemd kills the process after 5 minutes |
+| **Power-cut recovery** | `netplan-guard` runs at every boot before NetworkManager and restores the saved Wi-Fi network if a power cut left it empty |
 | **Type** | Jost 300/400/600 and Weather Icons, both SIL OFL and committed to `assets/`. Figures are tabular, so values do not shuffle sideways between refreshes |
 
 ---
@@ -340,6 +342,49 @@ ls /dev/spidev*   # should show /dev/spidev0.0
 ```
 
 If missing, run `sudo raspi-config` → Interface Options → SPI → Enable, then reboot.
+
+### Wi-Fi gone after a power cut
+
+**Symptom:** after a power cut the panel keeps showing the same old reading (an e-ink panel holds its last image with no power and no network). The Pi boots, but never appears on the network, and rebooting changes nothing. Your router shows no attempt from it to connect at all.
+
+**Cause:** Raspberry Pi OS keeps the Wi-Fi network in `/etc/netplan/90-NM-*.yaml` or `/etc/NetworkManager/system-connections/*.nmconnection`. NetworkManager rewrites these from time to time, and if the power goes in the minute or two before that write reaches the SD card, the file is left **0 bytes**. With no saved network, the Pi never tries to join Wi-Fi again.
+
+**Prevention:** the installer sets up `netplan-guard`, which runs at every boot before NetworkManager. If the network files have been emptied, it restores the last good copy it keeps in `/var/backups/netplan`, so the Pi comes back by itself. If you installed before this was added, `git pull` and re-run `bash install.sh`.
+
+**Recovering a Pi that is already stuck** (no guard installed yet):
+
+1. Power it off, take out the SD card, and put it in another Linux computer (or a second Pi).
+2. On the `rootfs` partition, look for empty files:
+   ```bash
+   sudo ls -la /media/$USER/rootfs/etc/netplan/ /media/$USER/rootfs/etc/NetworkManager/system-connections/
+   ```
+   Any of them showing a size of `0` is the problem. Delete them.
+3. Add the Wi-Fi network back as a NetworkManager keyfile. Replace the SSID and password with your own, and keep the file mode at `600` or NetworkManager will ignore it:
+   ```bash
+   sudo tee /media/$USER/rootfs/etc/NetworkManager/system-connections/preconfigured.nmconnection >/dev/null <<'EOF'
+   [connection]
+   id=preconfigured
+   type=wifi
+   interface-name=wlan0
+
+   [wifi]
+   mode=infrastructure
+   ssid=YOUR-WIFI-NAME
+
+   [wifi-security]
+   key-mgmt=wpa-psk
+   psk=YOUR-WIFI-PASSWORD
+
+   [ipv4]
+   method=auto
+
+   [ipv6]
+   method=auto
+   EOF
+   sudo chmod 600 /media/$USER/rootfs/etc/NetworkManager/system-connections/preconfigured.nmconnection
+   ```
+   If you set the Pi up with Raspberry Pi Imager, the SSID and password are also in `network-config` on the `bootfs` partition.
+4. Unmount the card, put it back, boot, and once it is on the network, re-run `bash install.sh` so the guard is in place for next time.
 
 ### Works fine but stops after a few months
 

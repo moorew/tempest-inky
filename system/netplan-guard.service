@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore Wi-Fi settings emptied by a power cut
+DefaultDependencies=no
+After=local-fs.target
+Before=NetworkManager.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/netplan-guard
+
+[Install]
+WantedBy=multi-user.target

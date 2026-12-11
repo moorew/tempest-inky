@@ -37,7 +37,7 @@ fi
 
 # ── Step 1: System packages ───────────────────────────────────────────────────
 
-echo "[1/7] Installing system packages..."
+echo "[1/8] Installing system packages..."
 sudo apt-get update -q
 sudo apt-get install -y \
     git \
@@ -53,7 +53,7 @@ echo "  Done."
 
 # ── Step 2: Enable SPI and I2C ────────────────────────────────────────────────
 
-echo "[2/7] Enabling SPI and I2C interfaces..."
+echo "[2/8] Enabling SPI and I2C interfaces..."
 CONFIG_FILE=""
 for candidate in /boot/firmware/config.txt /boot/config.txt; do
     if [ -f "$candidate" ]; then
@@ -83,7 +83,7 @@ fi
 
 # ── Step 3: Hardware group membership ────────────────────────────────────────
 
-echo "[3/7] Checking hardware group membership for $APP_USER..."
+echo "[3/8] Checking hardware group membership for $APP_USER..."
 NEEDS_GROUP_REBOOT=false
 for grp in spi i2c gpio; do
     if getent group "$grp" &>/dev/null; then
@@ -100,7 +100,7 @@ fi
 
 # ── Step 4: Bookworm SPI chip-select overlay fix ──────────────────────────────
 
-echo "[4/7] Checking SPI overlay config..."
+echo "[4/8] Checking SPI overlay config..."
 if [ -n "$CONFIG_FILE" ]; then
     if grep -q "dtparam=spi=on" "$CONFIG_FILE" && ! grep -q "dtoverlay=spi0-0cs" "$CONFIG_FILE"; then
         echo "  Applying Bookworm SPI chip-select fix to $CONFIG_FILE..."
@@ -118,7 +118,7 @@ fi
 # Only rebuild from scratch if the Python version has changed; otherwise
 # just upgrade packages in place — much faster on a Pi Zero 2W.
 
-echo "[5/7] Setting up Python virtual environment..."
+echo "[5/8] Setting up Python virtual environment..."
 VENV_STAMP="$SCRIPT_DIR/venv/.python_stamp"
 CURRENT_PY=$(python3 -c "import sys; print(sys.version_info[:2])")
 
@@ -147,7 +147,7 @@ echo "  Packages ready."
 
 # ── Step 6: API credentials ───────────────────────────────────────────────────
 
-echo "[6/7] Configuring Tempest API credentials..."
+echo "[6/8] Configuring Tempest API credentials..."
 SECRETS_FILE="$APP_HOME/secrets.py"
 LEGACY_SECRETS_FILE="$SCRIPT_DIR/secrets.py"
 
@@ -192,7 +192,7 @@ fi
 # network-online dependency (waits for WiFi before first run), and a 5-minute
 # timeout that kills a hung display write rather than blocking forever.
 
-echo "[7/7] Installing systemd service and timer..."
+echo "[7/8] Installing systemd service and timer..."
 
 sudo tee /etc/systemd/system/tempest-inky.service > /dev/null <<EOF
 [Unit]
@@ -266,6 +266,30 @@ sudo tee /etc/systemd/journald.conf.d/volatile.conf > /dev/null <<EOF
 Storage=volatile
 EOF
 sudo systemctl restart systemd-journald
+
+# ── Step 8: Keep Wi-Fi working after a power cut ─────────────────────────────
+# NetworkManager rewrites its saved Wi-Fi network from time to time. If the
+# power goes before that write reaches the SD card, the file is left empty and
+# the Pi never joins Wi-Fi again, even after a reboot. netplan-guard runs at
+# every boot before NetworkManager, and restores the last good copy if that
+# has happened. See "Wi-Fi gone after a power cut" in the README.
+
+echo "[8/8] Protecting Wi-Fi settings against power cuts..."
+if systemctl cat NetworkManager.service &>/dev/null; then
+    sudo install -m 755 -o root -g root "$SCRIPT_DIR/system/netplan-guard" /usr/local/sbin/netplan-guard
+    sudo install -m 644 -o root -g root "$SCRIPT_DIR/system/netplan-guard.service" /etc/systemd/system/netplan-guard.service
+    sudo systemctl daemon-reload
+    sudo systemctl enable netplan-guard.service >/dev/null 2>&1
+    # One run now takes the first backup of the working Wi-Fi settings.
+    sudo /usr/local/sbin/netplan-guard
+    if sudo sh -c 'ls /var/backups/netplan/np/* /var/backups/netplan/nm/* >/dev/null 2>&1'; then
+        echo "  Wi-Fi settings backed up; they will be restored at boot if a power cut empties them."
+    else
+        echo "  WARNING: no saved Wi-Fi network found to back up (wired-only, or configured some other way)."
+    fi
+else
+    echo "  NetworkManager not in use — skipping."
+fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 
