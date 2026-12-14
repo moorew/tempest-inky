@@ -32,6 +32,7 @@ type is black, or white on blue.
 import argparse
 import importlib.util
 import json
+import math
 import os
 import re
 import socket
@@ -238,6 +239,7 @@ WI = {
     "hurricane": "\uf073",
     "flood": "\uf07c",
     "smoke": "\uf062",
+    "clock": "\uf08c",
 }
 
 # Not a font glyph: draw_glyph draws it. An exclamation mark in a diamond,
@@ -246,6 +248,11 @@ WI = {
 # general alert glyph, and its "na" glyph is the letters N/A, which read as
 # a fault on the panel rather than as an alert.
 ALERT_MARK = "\u2b25"
+# Also drawn rather than set: Weather Icons has no battery, and its arrows
+# are hairlines beside the 100 px glyph.
+BATTERY_MARK = "\U0001f50b"
+TREND_UP = "\u2b06"
+TREND_DOWN = "\u2b07"
 
 # ── Geometry ──────────────────────────────────────────────────────────────────
 # Two columns split by a 3 px rule. Geometry must stay byte-identical between
@@ -309,25 +316,138 @@ TRACK_HEADLINE = -0.01 * SIZE_HEADLINE
 TRACK_VALUE = -0.02        # em, applied per size to the tier-2 numerals
 
 # ── Left column: NOW (x 0-361, full height) ───────────────────────────────────
+
+# Environment Canada's thresholds for what the row under the rule says.
+WIND_CHILL_MAX_TEMP = 0.0       # wind chill at 0 C or below...
+WIND_CHILL_MIN_WIND = 5.0       # ...in 5 km/h of wind or more
+HUMIDEX_MIN_TEMP = 20.0         # humidex at 20 C or above, a dew point above
+HUMIDEX_MIN_EXCESS = 1.0        # zero, and at least a degree above the air
+
+
+def humidex(temp, dew):
+    """Environment Canada's humidex from air temperature and dew point, C."""
+    vapour = 6.11 * math.exp(5417.7530 * (1 / 273.16 - 1 / (273.15 + dew)))
+    return temp + 0.5555 * (vapour - 10.0)
+
+
+def wind_chill(temp, wind_kph):
+    """Environment Canada's wind chill index, wind in km/h."""
+    v = wind_kph ** 0.16
+    return 13.12 + 0.6215 * temp - 11.37 * v + 0.3965 * temp * v
+
+
+def feels_row(weather):
+    """(label, value) for the first row under the rule, the Canadian way.
+
+    Wind chill and humidex are what Environment Canada reports, on its own
+    thresholds, and both are printed without a degree sign as it prints
+    them: they are indices, not temperatures. Between the two, the API's
+    feels-like is shown when it differs from the air. When it does not, the
+    row would only repeat the hero, so it carries the humidity instead.
+    """
+    temp = weather.get("temp")
+    feels = weather.get("feels_like")
+    wind = weather.get("wind_avg")
+    dew = weather.get("dew_point")
+    if temp is not None and wind is not None:
+        if temp <= WIND_CHILL_MAX_TEMP and wind >= WIND_CHILL_MIN_WIND:
+            return "WIND CHILL", fmt_num(wind_chill(temp, wind))
+    if temp is not None and dew is not None:
+        if temp >= HUMIDEX_MIN_TEMP and dew > 0:
+            value = humidex(temp, dew)
+            if value >= temp + HUMIDEX_MIN_EXCESS:
+                return "HUMIDEX", fmt_num(value)
+    if feels is not None and temp is not None and _rounded(feels, 0) != _rounded(temp, 0):
+        return "FEELS", fmt_temp(feels)
+    humidity = weather.get("humidity")
+    if humidity is not None:
+        return "HUMIDITY", fmt_num(humidity, suffix="%")
+    return "FEELS", fmt_temp(feels)
+
+
+PRECIP_HORIZON = 12 * 3600
+
+
+def precip_row(weather):
+    """(label, value) for the third row: the best chance of precipitation in
+    the next 12 hours, labelled with what would fall.
+
+    The NEXT zone already calls rain or snow starting within three hours;
+    this is the longer look — whether tonight or tomorrow morning needs the
+    shovel — and it holds its place at 0 % rather than disappearing.
+    """
+    now = weather.get("obs_time") or time.time()
+    hours = [
+        h for h in weather.get("hourly") or []
+        if h.get("time") and now - 3600 < h["time"] <= now + PRECIP_HORIZON
+        and h.get("prob") is not None
+    ]
+    if not hours:
+        return "PRECIP", DASH
+    peak = max(hours, key=lambda h: h["prob"])
+    kind = (peak.get("type") or "").lower()
+    if peak["prob"] <= 0:
+        temp = weather.get("temp")
+        kind = "snow" if temp is not None and temp <= 0 else "rain"
+    if "snow" in kind:
+        label = "SNOW"
+    elif any(k in kind for k in ("sleet", "ice", "freezing", "mix", "hail")):
+        label = "MIX"
+    else:
+        label = "RAIN"
+    return label, fmt_num(peak["prob"], suffix="%")
+
+
+LABEL_TRACK_MIN = 0.10      # em: the tightest a label may track to fit
+LABEL_LEADING = SIZE_LABEL  # baseline to baseline for a two-line label
+
+
+def draw_label(draw, x, baseline, label, max_width, fill=BLACK):
+    """A micro-label in its column, on the value's baseline.
+
+    Tracks at the usual 0.16em; if that is too wide it tightens toward
+    0.10em; if it still does not fit and has a space, it stacks onto two
+    lines with the last line on the value's baseline (`WIND` over `CHILL`).
+    """
+    font = regular(SIZE_LABEL)
+    track = TRACK_LABEL
+    while track >= LABEL_TRACK_MIN * SIZE_LABEL - 1e-6:
+        if text_width(label, font, track) <= max_width:
+            draw_text(draw, x, baseline, label, font, track, fill=fill)
+            return
+        track -= 0.01 * SIZE_LABEL
+    if " " in label:
+        first, rest = label.split(" ", 1)
+        draw_text(draw, x, baseline - LABEL_LEADING, first, font, TRACK_LABEL, fill=fill)
+        draw_text(draw, x, baseline, rest, font, TRACK_LABEL, fill=fill)
+        return
+    draw_text(draw, x, baseline, label, font, LABEL_TRACK_MIN * SIZE_LABEL, fill=fill)
+
 # padding 26 vertical / 24 horizontal, content vertically centred as one
 # block. Every box height below is the design's, so the block sums to a
 # fixed 416 and the centring cannot drift when a value changes width.
 
-NOW_PAD_Y = 26
+# Three rows sit under the rule. The glyph and temperature boxes are the two
+# sofa-distance elements and keep their full size; the room for the third
+# row comes from the padding and the space either side of the rule.
+NOW_PAD_Y = 22
 NOW_GLYPH_BOX = 108
 NOW_TEMP_BOX = 136          # 172 px at line-height 0.78
 NOW_TEMP_GAP = 10
-NOW_RULE_ABOVE = 32
-NOW_RULE_BELOW = 22
-NOW_ROW_H = 46              # FEELS and TODAY rows
-NOW_ROW_GAP = 14
-NOW_LABEL_COL = 96          # fixed label column: values start at x=120
-NOW_SLASH_MARGIN = 10
+NOW_RULE_ABOVE = 22
+NOW_RULE_BELOW = 16
+NOW_ROWS = 3                # feels / today / precipitation
+NOW_ROW_H = 42
+NOW_ROW_GAP = 8
+NOW_LABEL_COL = 116         # fixed label column: values start at x=140.
+                            # Wide enough for HUMIDEX; WIND CHILL stacks.
+NOW_SLASH_MARGIN = 8
+NOW_TREND_GAP = 22          # condition glyph to trend arrow
 
 NOW_BLOCK_H = (
     NOW_GLYPH_BOX + NOW_TEMP_GAP + NOW_TEMP_BOX
     + NOW_RULE_ABOVE + RULE_INNER + NOW_RULE_BELOW
-    + NOW_ROW_H + NOW_ROW_GAP + NOW_ROW_H
+    + NOW_ROWS * NOW_ROW_H + (NOW_ROWS - 1) * NOW_ROW_GAP
 )
 assert NOW_BLOCK_H + 2 * NOW_PAD_Y <= HEIGHT, "left column block does not fit"
 
@@ -712,6 +832,12 @@ def draw_glyph(draw, x, centre_y, glyph, size, fill=BLACK):
     if glyph == ALERT_MARK:
         draw_alert_mark(draw, x, centre_y, size, fill)
         return
+    if glyph == BATTERY_MARK:
+        draw_battery_mark(draw, x, centre_y, size, fill)
+        return
+    if glyph in (TREND_UP, TREND_DOWN):
+        draw_trend_arrow(draw, x, centre_y, size, glyph == TREND_UP, fill)
+        return
     font = icon(size)
     draw_text(draw, x, baseline_for(draw, glyph, font, centre_y), glyph, font, fill=fill)
 
@@ -735,6 +861,43 @@ def draw_alert_mark(draw, x, centre_y, size, fill=BLACK):
     m.rectangle([bx, round(side * 0.27), bx + bar - 1, round(side * 0.58)], fill=255)
     m.rectangle([bx, round(side * 0.66), bx + bar - 1, round(side * 0.66) + bar - 1], fill=255)
     draw.bitmap((round(x), round(centre_y - side / 2)), mask, fill=fill)
+
+
+def draw_battery_mark(draw, x, centre_y, size, fill=BLACK):
+    """A battery on its side with one short cell of charge, left-aligned at x."""
+    width, height = round(size * 1.05), round(size * 0.56)
+    stroke = max(2, round(size * 0.09))
+    nub_w, nub_h = max(2, round(size * 0.1)), round(height * 0.42)
+    mask = Image.new("L", (width + nub_w + 1, height + 1), 0)
+    m = ImageDraw.Draw(mask)
+    m.rectangle([0, 0, width - 1, height - 1], fill=255)
+    m.rectangle([stroke, stroke, width - 1 - stroke, height - 1 - stroke], fill=0)
+    m.rectangle([width, (height - nub_h) // 2, width + nub_w - 1,
+                 (height + nub_h) // 2 - 1], fill=255)
+    pad = stroke * 2
+    m.rectangle([pad, pad, pad + round(width * 0.18), height - 1 - pad], fill=255)
+    draw.bitmap((round(x), round(centre_y - height / 2)), mask, fill=fill)
+
+
+def trend_arrow_size(size):
+    """(width, height) of the drawn trend arrow at a glyph size."""
+    return round(size * 0.46), round(size * 0.62)
+
+
+def draw_trend_arrow(draw, x, centre_y, size, up, fill=BLACK):
+    """A solid up or down arrow, left-aligned at x, stroked like the glyphs."""
+    width, height = trend_arrow_size(size)
+    shaft = max(3, round(size * 0.12))
+    head = round(width * 0.95)
+    mask = Image.new("L", (width + 1, height + 1), 0)
+    m = ImageDraw.Draw(mask)
+    centre = width / 2
+    m.polygon([(0, head / 2 + 2), (centre, 0), (width, head / 2 + 2)], fill=255)
+    m.rectangle([round(centre - shaft / 2), round(head / 2), round(centre + shaft / 2) - 1,
+                 height], fill=255)
+    if not up:
+        mask = mask.transpose(Image.FLIP_TOP_BOTTOM)
+    draw.bitmap((round(x), round(centre_y - (height + 1) / 2)), mask, fill=fill)
 
 
 def temp_band_ink(value):
@@ -1466,11 +1629,56 @@ def fetch_all():
 
     if weather is not None:
         weather["alert"] = resolve_alert(region, lat, lon, location["area"])
+        state["history"] = record_reading(state.get("history"), weather)
+        weather["temp_trend"] = temp_trend(state["history"])
 
     if weather:
         state["payload"] = {k: v for k, v in weather.items() if k != "stale"}
     save_state(state)
     return weather
+
+
+# ── Temperature trend ─────────────────────────────────────────────────────────
+# The Tempest REST API returns the latest observation only, so the trend is
+# built from the panel's own readings, kept in the state file so a reboot
+# does not lose them.
+
+HISTORY_SECONDS = 3 * 3600
+TREND_WINDOW = (40 * 60, 100 * 60)  # compare with a reading 40-100 min old
+TREND_TARGET = 60 * 60              # ...preferring the one nearest an hour
+TREND_MIN_RATE = 1.0                # C per hour before an arrow is drawn
+
+
+def record_reading(history, weather):
+    """Append this observation to the rolling history, if it is new."""
+    obs_time, temp = weather.get("obs_time"), weather.get("temp")
+    reference = obs_time or time.time()
+    kept = [
+        h for h in (history or [])
+        if isinstance(h, list) and len(h) == 2
+        and 0 <= reference - h[0] <= HISTORY_SECONDS
+    ]
+    if obs_time and temp is not None and not weather.get("stale"):
+        if not kept or kept[-1][0] < obs_time:
+            kept.append([obs_time, temp])
+    return kept
+
+
+def temp_trend(history):
+    """Change in C per hour over roughly the last hour, or None.
+
+    None until there is a reading 40-100 minutes old to compare with, so
+    the first hour after a long outage simply shows no arrow.
+    """
+    if not history:
+        return None
+    now_t, now_temp = history[-1]
+    lo, hi = TREND_WINDOW
+    candidates = [h for h in history if lo <= now_t - h[0] <= hi]
+    if not candidates:
+        return None
+    then_t, then_temp = min(candidates, key=lambda h: abs(now_t - h[0] - TREND_TARGET))
+    return (now_temp - then_temp) / ((now_t - then_t) / 3600)
 
 
 # ── The NEXT zone's content ───────────────────────────────────────────────────
@@ -1525,14 +1733,14 @@ def select_concern(weather):
     if obs_time and (reference - obs_time) > STATION_SILENT_SECONDS:
         silent_for = int((reference - obs_time) / 60)
         return {
-            "glyph": WI["na"],
+            "glyph": WI["clock"],
             "headline": "Station silent",
             "clauses": [f"last {hhmm(obs_time)}", f"{silent_for} min ago"],
         }
     battery = weather.get("battery")
     if battery is not None and battery < BATTERY_LOW_VOLTS:
         return {
-            "glyph": WI["na"],
+            "glyph": BATTERY_MARK,
             "headline": "Battery low",
             "clauses": [f"{battery:.2f} V", exact_clause],
         }
@@ -1862,9 +2070,24 @@ def draw_now(draw, weather):
 
     # The glyph is centred on its ink over the same axis as the number, so
     # the two read as one stack. The rule and the rows below keep the grid.
+    # When the air is warming or cooling by a degree an hour or more, an
+    # arrow joins the glyph and the pair is centred together: it is a shape,
+    # so like the glyph it reads from the sofa.
     glyph = condition_glyph(weather.get("icon_name"), is_night(weather))
-    glyph_x = centred_x(*ink_span(glyph, icon(SIZE_HERO_GLYPH)))
-    draw_glyph(draw, glyph_x, y + NOW_GLYPH_BOX / 2, glyph, SIZE_HERO_GLYPH, fill=fg)
+    left, right = ink_span(glyph, icon(SIZE_HERO_GLYPH))
+    trend = weather.get("temp_trend")
+    arrow = None
+    if trend is not None and abs(trend) >= TREND_MIN_RATE:
+        arrow = TREND_UP if trend > 0 else TREND_DOWN
+    centre = y + NOW_GLYPH_BOX / 2
+    if arrow:
+        arrow_w = trend_arrow_size(SIZE_HERO_GLYPH)[0]
+        glyph_x = centred_x(left, right + NOW_TREND_GAP + arrow_w)
+        draw_glyph(draw, glyph_x, centre, glyph, SIZE_HERO_GLYPH, fill=fg)
+        draw_glyph(draw, glyph_x + right + NOW_TREND_GAP, centre, arrow,
+                   SIZE_HERO_GLYPH, fill=fg)
+    else:
+        draw_glyph(draw, centred_x(left, right), centre, glyph, SIZE_HERO_GLYPH, fill=fg)
     y += NOW_GLYPH_BOX + NOW_TEMP_GAP
 
     # Whole degrees: 22°, not 21.8°. Dropping the decimal is ~35 % narrower,
@@ -1885,12 +2108,11 @@ def draw_now(draw, weather):
     track_value = TRACK_VALUE * SIZE_HILO
     value_x = LEFT_X0 + NOW_LABEL_COL
 
+    label_room = NOW_LABEL_COL - CLEARANCE
     baseline = baseline_for(draw, "0", value_font, y + NOW_ROW_H / 2)
-    draw_text(draw, LEFT_X0, baseline, "FEELS", label_font, TRACK_LABEL, fill=fg)
-    draw_text(
-        draw, value_x, baseline, fmt_temp(weather.get("feels_like")),
-        value_font, track_value, fill=fg,
-    )
+    label, value = feels_row(weather)
+    draw_label(draw, LEFT_X0, baseline, label, label_room, fill=fg)
+    draw_text(draw, value_x, baseline, value, value_font, track_value, fill=fg)
     y += NOW_ROW_H + NOW_ROW_GAP
 
     baseline = baseline_for(draw, "0", value_font, y + NOW_ROW_H / 2)
@@ -1904,6 +2126,12 @@ def draw_now(draw, weather):
     draw_text(draw, x, baseline, "/", slash_font, fill=fg)
     x += slash_font.getlength("/") + NOW_SLASH_MARGIN
     draw_text(draw, x, baseline, low, value_font, track_value, fill=fg)
+    y += NOW_ROW_H + NOW_ROW_GAP
+
+    baseline = baseline_for(draw, "0", value_font, y + NOW_ROW_H / 2)
+    label, value = precip_row(weather)
+    draw_label(draw, LEFT_X0, baseline, label, label_room, fill=fg)
+    draw_text(draw, value_x, baseline, value, value_font, track_value, fill=fg)
 
 
 # ── Right zone A: METRICS (y 0-168) ───────────────────────────────────────────
@@ -2333,6 +2561,7 @@ SCENARIOS = {
     },
     "storm": {
         "temp": 25.4, "feels": 27.1, "high": 26.0, "low": 17.0, "dew": 19.0,
+        "trend": -2.6,
         "icon": "storm", "conditions": "thunderstorms",
         "wind": 34.0, "rain": 4.2, "pressure": 998.0, "daylight": "15h12",
         "alert": {"severity": "watch", "event": "Storm watch", "area": "", "hours": 4},
@@ -2343,6 +2572,7 @@ SCENARIOS = {
     },
     "snow": {
         "temp": -9.2, "feels": -14.3, "high": -8.0, "low": -17.0, "dew": -13.0,
+        "trend": -1.4,
         "icon": "snow", "conditions": "snow all day",
         "wind": 41.0, "rain": 0.0, "pressure": 994.0, "daylight": "8h36",
         "alert": {"severity": "warning", "event": "Snowfall warning",
@@ -2364,6 +2594,7 @@ SCENARIOS = {
     },
     "statement": {
         "temp": -3.4, "feels": -9.1, "high": -2.0, "low": -8.0, "dew": -6.0,
+        "trend": -1.2,
         "icon": "snow", "conditions": "snow showers",
         "wind": 31.0, "rain": 0.0, "pressure": 1009.0, "daylight": "8h58",
         "alert": {"severity": "advisory", "event": "special weather statement",
@@ -2377,6 +2608,7 @@ SCENARIOS = {
     },
     "heat": {
         "temp": 33.4, "feels": 36.2, "high": 34.0, "low": 21.0, "dew": 20.0,
+        "trend": 1.3,
         "icon": "clear", "conditions": "clear and very hot",
         "wind": 8.0, "rain": 0.0, "pressure": 1018.0, "daylight": "15h44",
         "alert": {"severity": "advisory", "event": "Heat advisory",
@@ -2407,6 +2639,7 @@ def scenario_weather(name):
 
     return {
         "temp": spec["temp"],
+        "temp_trend": spec.get("trend"),
         "feels_like": spec["feels"],
         "condition": spec["conditions"],
         "icon_name": SCENARIO_ICONS[spec["icon"]],
