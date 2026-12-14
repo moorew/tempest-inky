@@ -18,7 +18,9 @@ and METRICS / NEXT / LATER stacked on the right at 168 + 160 + 152.
 The layout is a grid, not a set of centred boxes. Three rules generate most
 of the numbers: one 24 px margin every zone insets by, fixed-width label
 columns so values start on shared verticals, and nothing within 12 px of a
-rule.
+rule. The one centred element is the hero stack — condition glyph over
+temperature — because a left-aligned number that can be `5°` or `-24°` has
+no stable edge to align to.
 
 Colour is fill only. The 362x480 left field carries official alert severity
 and nothing else; the 12 px forecast bars carry absolute temperature and
@@ -269,6 +271,7 @@ LATER_Y0, LATER_Y1 = NEXT_Y1, NEXT_Y1 + LATER_H             # 328 - 480
 # no glyph under 21 px, and tracking never tighter than -0.03em.
 
 SIZE_TEMP = 172
+SIZE_TEMP_MIN = 150     # floor for the hero when a value must step down to fit
 SIZE_HERO_GLYPH = 100
 SIZE_HILO = 44          # feels-like, today's high and low
 SIZE_SLASH = 26         # the Jost 300 `/` between high and low
@@ -486,7 +489,77 @@ def digit_advance(font):
     return max(font.getlength(c) for c in DIGITS)
 
 
-def text_width(content, font, track=0.0):
+# The minus, in em. Jost's hyphen is 0.21em long and sits on the x-height,
+# so beside 172 px lining figures it read as a stub hugging the margin, low
+# on the line, and barely registered from the sofa. Its own U+2212 is long
+# enough but sits just as low and is too wide to fit `-19°` in the column.
+# So the minus is drawn: a bar at the hyphen's stroke weight, centred on the
+# figures rather than on the lowercase, long enough to read as a sign.
+MINUS_BAR = 0.34
+MINUS_GAP = 0.08    # clear space between the bar and the digit's ink
+
+
+def is_numeric_minus(content, i):
+    """True when content[i] is a minus sign on a number, not a word hyphen."""
+    return (
+        content[i] in "-\u2212"
+        and i + 1 < len(content)
+        and content[i + 1] in DIGITS
+        and (i == 0 or not content[i - 1].isalnum())
+    )
+
+
+def glyph_ink(font, char):
+    """(top, bottom) of a character's ink relative to its baseline.
+
+    font.getbbox clamps the bottom edge to the baseline, which reports a
+    hyphen as reaching all the way down to it, so the ink is measured.
+    """
+    size = getattr(font, "size", 20)
+    mask = Image.new("L", (size * 2, size * 2), 0)
+    ImageDraw.Draw(mask).text((size // 2, size * 3 // 2), char, font=font,
+                              fill=255, anchor="ls")
+    box = mask.getbbox()
+    if not box:
+        return -size * 0.7, 0
+    return box[1] - size * 3 // 2, box[3] - size * 3 // 2
+
+
+@lru_cache(maxsize=64)
+def minus_metrics(font):
+    """(length, thickness, top, gap) of the drawn minus, in px.
+
+    `top` is relative to the baseline. The bar takes its weight from the
+    face's own hyphen and its centre from the figures' ink, so it matches
+    the digits at every size on the panel.
+    """
+    size = getattr(font, "size", 20)
+    fig_top, fig_bottom = glyph_ink(font, "0")
+    dash_top, dash_bottom = glyph_ink(font, "-")
+    thickness = max(2, round(dash_bottom - dash_top))
+    length = max(4, round(MINUS_BAR * size))
+    top = round((fig_top + fig_bottom) / 2 - thickness / 2)
+    gap = max(2, round(MINUS_GAP * size))
+    return length, thickness, top, gap
+
+
+def minus_advance(font, content, i, tabular=True):
+    """Advance of the minus at content[i], so its bar ends `gap` px before
+    the next figure's ink rather than its sidebearing.
+
+    Measured to the ink because Jost's sidebearings differ by a factor of
+    four — `1` carries 71 units of air on its left, `4` carries 16 — and a
+    fixed advance set `-1` visibly looser than `-4`.
+    """
+    length, _, _, gap = minus_metrics(font)
+    digit = content[i + 1]
+    lead = font.getbbox(digit, anchor="ls")[0]
+    if tabular:
+        lead += (digit_advance(font) - font.getlength(digit)) / 2
+    return length + gap - lead
+
+
+def text_width(content, font, track=0.0, tabular=True):
     """Width of a string as draw_text will lay it out.
 
     Kerning is ignored, which makes this very slightly wide for lettered
@@ -496,7 +569,14 @@ def text_width(content, font, track=0.0):
     if not content:
         return 0.0
     advance = digit_advance(font)
-    total = sum(advance if c in DIGITS else font.getlength(c) for c in content)
+    total = 0.0
+    for i, c in enumerate(content):
+        if is_numeric_minus(content, i):
+            total += minus_advance(font, content, i, tabular)
+        elif c in DIGITS and tabular:
+            total += advance
+        else:
+            total += font.getlength(c)
     return total + track * (len(content) - 1)
 
 
@@ -524,13 +604,16 @@ def hard_text(draw, xy, content, font, fill):
     draw.bitmap((left, top), mask.point(lambda v: 255 if v >= 128 else 0), fill=fill)
 
 
-def draw_text(draw, x, baseline, content, font, track=0.0, fill=BLACK, align="left"):
+def draw_text(draw, x, baseline, content, font, track=0.0, fill=BLACK,
+              align="left", tabular=True):
     """Draw one line on a baseline, with letter-spacing and tabular figures.
 
     PIL has no tracking and no `tnum`, so both are applied by hand. Digits
     are placed one at a time, centred in the tabular advance; runs of
     anything else are drawn whole when there is no tracking, so the face's
-    kerning survives in the headline and the sub-line.
+    kerning survives in the headline and the sub-line. A minus on a number
+    is drawn as a bar (see MINUS_BAR). `tabular=False` sets the digits on
+    their own advances, which only the hero uses.
 
     `stroke_width` is never passed. The old faces used a stroke to fake a
     bold weight, which grows glyphs outward and closes the counters of 8, 6
@@ -539,7 +622,7 @@ def draw_text(draw, x, baseline, content, font, track=0.0, fill=BLACK, align="le
     if not content:
         return
     if align == "right":
-        x -= text_width(content, font, track)
+        x -= text_width(content, font, track, tabular)
     advance = digit_advance(font)
     run = ""
 
@@ -549,8 +632,20 @@ def draw_text(draw, x, baseline, content, font, track=0.0, fill=BLACK, align="le
             x += font.getlength(run)
         return x
 
-    for char in content:
-        if char in DIGITS:
+    for i, char in enumerate(content):
+        if is_numeric_minus(content, i):
+            x = flush(x)
+            run = ""
+            length, thickness, top, _ = minus_metrics(font)
+            x0, y0 = round(x), round(baseline + top)
+            draw.rectangle([x0, y0, x0 + length - 1, y0 + thickness - 1], fill=fill)
+            x += minus_advance(font, content, i, tabular) + track
+        elif char in DIGITS and not tabular:
+            x = flush(x)
+            run = ""
+            hard_text(draw, (x, baseline), char, font, fill)
+            x += font.getlength(char) + track
+        elif char in DIGITS:
             x = flush(x)
             run = ""
             natural = font.getlength(char)
@@ -1552,6 +1647,86 @@ def next_hours(weather, count=NEXT_HOURS):
 
 # ── Left column: NOW (x 0-361, full height) ───────────────────────────────────
 
+def ink_span(content, font, track=0.0, tabular=True):
+    """(left, right) of the ink draw_text lays down from x=0, in px.
+
+    Measured from a scratch mask rather than summed from metrics, so it
+    agrees with what draw_text actually paints: the drawn minus, the
+    figures' sidebearings and the degree's right-hand air included.
+    """
+    if not content:
+        return 0.0, 0.0
+    size = getattr(font, "size", 20)
+    width = int(text_width(content, font, track, tabular)) + 3 * size
+    mask = Image.new("L", (width, size * 2), 0)
+    draw_text(ImageDraw.Draw(mask), size, size * 1.5, content, font, track,
+              fill=255, tabular=tabular)
+    box = mask.getbbox()
+    if not box:
+        return 0.0, 0.0
+    return box[0] - size, box[2] - size
+
+
+def centred_x(left, right, x0=LEFT_X0, x1=LEFT_X1):
+    """Origin that centres ink spanning (left, right) between x0 and x1."""
+    return x0 + (x1 - x0 - (right - left)) / 2 - left
+
+
+@lru_cache(maxsize=32)
+def hero_layout(content):
+    """(font, track, x) for the hero temperature.
+
+    The hero is centred on its own ink. Left-aligned, a single figure left
+    half the column empty and a negative one hung a short dash on the
+    margin, so `5°`, `-3°` and `22°` each sat somewhere different relative
+    to the glyph above. Centred, every value sits on the same axis.
+
+    Figures are proportional here, not tabular. Tabular spacing exists to
+    stop digits shuffling inside a fixed position, and a centred hero has
+    no fixed position to protect; what it did do was set `1` in a slot
+    built for `4`, so `11°` and `-1°` looked gappy at 172 px.
+
+    It steps the size down only if the value would otherwise cross a
+    margin, which with the full-length minus is -20° and colder: those land
+    at 162-168 px and still read from the sofa. The fit is tested with the
+    ones digit swapped for the widest figure, so a whole decade shares one
+    size and a cold snap does not resize the hero from one reading to the
+    next.
+    """
+    measure = LEFT_X1 - LEFT_X0
+    widest = max(DIGITS, key=semibold(SIZE_TEMP).getlength)
+    ones = max((i for i, c in enumerate(content) if c in DIGITS), default=None)
+    probe = content if ones is None else content[:ones] + widest + content[ones + 1:]
+    size = SIZE_TEMP
+    while True:
+        font = semibold(size)
+        track = TRACK_TEMP * size / SIZE_TEMP
+        left, right = ink_span(probe, font, track, tabular=False)
+        if right - left <= measure or size <= SIZE_TEMP_MIN:
+            break
+        size -= 2
+    return font, track, centred_x(*ink_span(content, font, track, tabular=False))
+
+
+def draw_hero(draw, centre_y, temp, fill):
+    """The temperature, centred in the column on its own ink."""
+    if temp is None:
+        # An em dash at 172 px is a solid slab that reads as a redaction
+        # rather than as a missing reading, so the no-data mark drops to the
+        # tier-2 size, centred where the number would be.
+        font = semibold(SIZE_HILO)
+        x = centred_x(*ink_span(DASH, font))
+        draw_text(draw, x, baseline_for(draw, "0", font, centre_y), DASH, font,
+                  fill=fill)
+        return
+    content = fmt_temp(temp)
+    font, track, x = hero_layout(content)
+    # The reference stays "0" so a value keeps its baseline whatever its
+    # digits are, and a stepped-down size stays centred in the box.
+    draw_text(draw, x, baseline_for(draw, "0", font, centre_y), content, font,
+              track, fill=fill, tabular=False)
+
+
 def draw_now(draw, weather):
     """Condition glyph, temperature and today's range, on the severity field.
 
@@ -1574,25 +1749,17 @@ def draw_now(draw, weather):
     # below it moves when a digit is added.
     y = NOW_PAD_Y + (HEIGHT - 2 * NOW_PAD_Y - NOW_BLOCK_H) / 2
 
+    # The glyph is centred on its ink over the same axis as the number, so
+    # the two read as one stack. The rule and the rows below keep the grid.
     glyph = condition_glyph(weather.get("icon_name"), is_night(weather))
-    draw_glyph(draw, LEFT_X0, y + NOW_GLYPH_BOX / 2, glyph, SIZE_HERO_GLYPH, fill=fg)
+    glyph_x = centred_x(*ink_span(glyph, icon(SIZE_HERO_GLYPH)))
+    draw_glyph(draw, glyph_x, y + NOW_GLYPH_BOX / 2, glyph, SIZE_HERO_GLYPH, fill=fg)
     y += NOW_GLYPH_BOX + NOW_TEMP_GAP
 
     # Whole degrees: 22°, not 21.8°. Dropping the decimal is ~35 % narrower,
     # which is what funds 172 px. The exact value is on the NEXT sub-line,
     # read at walk-up — nobody decides anything on 0.8 C from a sofa.
-    temp = weather.get("temp")
-    if temp is None:
-        # An em dash at 172 px is a solid slab that reads as a redaction
-        # rather than as a missing reading, so the no-data mark drops to the
-        # tier-2 size on the same baseline.
-        temp_str, temp_font, track = DASH, semibold(SIZE_HILO), 0.0
-    else:
-        temp_str, temp_font, track = fmt_temp(temp), semibold(SIZE_TEMP), TRACK_TEMP
-    draw_row(
-        draw, LEFT_X0, y + NOW_TEMP_BOX / 2, temp_str, temp_font, track,
-        fill=fg, ref="0",
-    )
+    draw_hero(draw, y + NOW_TEMP_BOX / 2, weather.get("temp"), fg)
     y += NOW_TEMP_BOX + NOW_RULE_ABOVE
 
     draw.rectangle(
@@ -1874,8 +2041,28 @@ def check_widths():
     if not fonts_loaded():
         print("Fonts missing — skipping the width checks.")
         return
-    hero = text_width("-19°", semibold(SIZE_TEMP), TRACK_TEMP)
-    assert hero <= LEFT_X1 - LEFT_X0, f"hero temperature overflows: {hero:.0f} px"
+    # The hero: every positive value and anything down to -19 at full size,
+    # and the widest negative there is still inside the margins.
+    measure = LEFT_X1 - LEFT_X0
+    for value, full_size in (("44°", True), ("-19°", True), ("-44°", False)):
+        font, track, x = hero_layout(value)
+        left, right = ink_span(value, font, track, tabular=False)
+        assert x + left >= LEFT_X0 and x + right <= LEFT_X1, (
+            f"hero {value} overflows: {right - left:.0f} px of {measure}"
+        )
+        assert not full_size or font.size == SIZE_TEMP, (
+            f"hero {value} stepped down to {font.size} px"
+        )
+
+    # TODAY: two negative two-digit values is the widest the row gets.
+    value_font = semibold(SIZE_HILO)
+    track_value = TRACK_VALUE * SIZE_HILO
+    today = (
+        2 * text_width("-10°", value_font, track_value)
+        + 2 * NOW_SLASH_MARGIN + light(SIZE_SLASH).getlength("/")
+    )
+    budget = LEFT_X1 - LEFT_X0 - NOW_LABEL_COL
+    assert today <= budget, f"TODAY row overflows: {today:.0f} px of {budget}"
 
     headline = text_width(
         "Snowfall warning", semibold(SIZE_HEADLINE), TRACK_HEADLINE,

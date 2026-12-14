@@ -18,7 +18,7 @@ Two columns split by a rule at x=362, with fixed geometry — nothing moves betw
 
 | Zone | Contents |
 |------|----------|
-| **NOW** (362 × 480, left) | The condition as a 100 px glyph, the temperature at 172 px in whole degrees, and below a rule, the feels-like and today's high and low on a shared label column. Fills with the alert colour when a government warning is active — a field of ink has no legibility threshold at all, so it registers from anywhere in the room. |
+| **NOW** (362 × 480, left) | The condition as a 100 px glyph over the temperature at 172 px in whole degrees, centred together as one stack so `5°`, `-3°` and `22°` all sit on the same axis, and below a rule, the feels-like and today's high and low on a shared label column. Fills with the alert colour when a government warning is active — a field of ink has no legibility threshold at all, so it registers from anywhere in the room. |
 | **METRICS** (168 px) | Wind, rain, pressure and daylight in a 2×2 grid — always these four, always in this order, each carrying its unit in the label so the value stays as large as the cell allows. A metric with no data shows a dash rather than disappearing. |
 | **NEXT** (160 px) | The single highest-priority thing worth knowing — an official alert, lightning, rain starting, gusts, frost, or station trouble — in sentence case, over a sub-line of qualifying figures, over the next four hours. When nothing needs flagging it shows the current condition instead, such as `Partly cloudy`, and keeps its height either way. The exact temperature lives on the sub-line, since the hero rounds. |
 | **LATER** (152 px) | Five days: name, condition glyph, a 12 px temperature bar and the high. Bar *length* is relative to that week's own range, so it shows the week's shape; bar *fill* is absolute — blue below 0 °C, green to 9, white to 19, then yellow, orange and red — so it shows the week's level. There is no key: the high is printed beside every bar, so the panel teaches its own scale. |
@@ -255,7 +255,7 @@ The display will update automatically ~2 minutes after boot, then every 15 minut
 | **Logging** | systemd journal (RAM-backed; no extra SD card wear) |
 | **Hang protection** | systemd kills the process after 5 minutes |
 | **Power-cut recovery** | `netplan-guard` runs at every boot before NetworkManager and restores the saved Wi-Fi network if a power cut left it empty |
-| **Type** | Jost 300/400/600 and Weather Icons, both SIL OFL and committed to `assets/`. Figures are tabular, so values do not shuffle sideways between refreshes |
+| **Type** | Jost 300/400/600 and Weather Icons, both SIL OFL and committed to `assets/`. Figures are tabular, so values do not shuffle sideways between refreshes; the centred hero is the one exception, set proportionally so `11°` and `-1°` are not gappy. A minus on a number is drawn as a bar at the figures' weight and centred on them, rather than Jost's short, low hyphen |
 
 ---
 
