@@ -232,7 +232,20 @@ WI = {
     "lightning": "\uf016",
     "hot": "\uf072",
     "na": "\uf07b",
+    "snow-wind": "\uf064",
+    "rain-mix": "\uf017",
+    "tornado": "\uf056",
+    "hurricane": "\uf073",
+    "flood": "\uf07c",
+    "smoke": "\uf062",
 }
+
+# Not a font glyph: draw_glyph draws it. An exclamation mark in a diamond,
+# which is the mark Environment Canada puts on its own alert banners, for an
+# official alert whose hazard cannot be worked out. Weather Icons has no
+# general alert glyph, and its "na" glyph is the letters N/A, which read as
+# a fault on the panel rather than as an alert.
+ALERT_MARK = "\u2b25"
 
 # ── Geometry ──────────────────────────────────────────────────────────────────
 # Two columns split by a 3 px rule. Geometry must stay byte-identical between
@@ -696,8 +709,32 @@ def draw_glyph(draw, x, centre_y, glyph, size, fill=BLACK):
     """
     if not glyph:
         return
+    if glyph == ALERT_MARK:
+        draw_alert_mark(draw, x, centre_y, size, fill)
+        return
     font = icon(size)
     draw_text(draw, x, baseline_for(draw, glyph, font, centre_y), glyph, font, fill=fill)
+
+
+def draw_alert_mark(draw, x, centre_y, size, fill=BLACK):
+    """An exclamation mark in an outlined diamond, left-aligned at x.
+
+    Drawn through a mask so it is hard-edged on any ground, like the type.
+    Sized so its ink matches a Weather Icons glyph at the same size.
+    """
+    side = round(size * 0.94)
+    stroke = max(2, round(size * 0.09))
+    mask = Image.new("L", (side + 1, side + 1), 0)
+    m = ImageDraw.Draw(mask)
+    half = side / 2
+    m.polygon([(half, 0), (side, half), (half, side), (0, half)], fill=255)
+    inset = stroke * 1.42
+    m.polygon([(half, inset), (side - inset, half), (half, side - inset), (inset, half)], fill=0)
+    bar = max(2, stroke)
+    bx = round(half - bar / 2)
+    m.rectangle([bx, round(side * 0.27), bx + bar - 1, round(side * 0.58)], fill=255)
+    m.rectangle([bx, round(side * 0.66), bx + bar - 1, round(side * 0.66) + bar - 1], fill=255)
+    draw.bitmap((round(x), round(centre_y - side / 2)), mask, fill=fill)
 
 
 def temp_band_ink(value):
@@ -743,24 +780,66 @@ def condition_glyph(icon_name, night=False):
     return WI["na"]
 
 
-def alert_glyph(event):
-    """A glyph for an official alert, chosen from its event name."""
-    name = (event or "").lower()
-    if any(k in name for k in ("snow", "blizzard", "winter", "flurr", "squall")):
-        return WI["snow"]
-    if any(k in name for k in ("freezing", "frost", "cold", "wind chill", "ice")):
-        return WI["snowflake"]
-    if any(k in name for k in ("thunder", "storm", "tornado", "hurricane", "tropical")):
-        return WI["thunderstorm"]
-    if any(k in name for k in ("rain", "flood", "rainfall")):
-        return WI["rain"]
-    if "fog" in name:
-        return WI["fog"]
-    if "wind" in name or "gale" in name:
-        return WI["wind"]
-    if "heat" in name or "humidex" in name:
-        return WI["hot"]
-    return WI["na"]
+# Hazards an official alert can be about: (glyph, label, pattern). The
+# patterns are matched against the event name first and, when the name does
+# not say (`Special weather statement`), against the alert's own text. In
+# the text, the hazard that appears first wins, because Environment Canada
+# and the NWS both lead with the headline hazard and then mention others in
+# passing ("Snow squalls tonight ... winds gusting to 60 km/h"). Two
+# patterns starting at the same place resolve to the longer match, so
+# `snow squall` beats `snow` and `wind chill` beats `wind`.
+ALERT_HAZARDS = [
+    ("tornado", "Tornado risk", r"\btornado(es)?\b"),
+    ("hurricane", "Tropical storm", r"\bhurricane\b|\btropical storm\b"),
+    ("thunderstorm", "Thunderstorms", r"\b(severe )?thunderstorms?\b|\bthunder\b"),
+    ("lightning", "Lightning", r"\blightning\b"),
+    ("snow-wind", "Snow squalls", r"\b(lake[- ]effect )?snow ?squalls?\b|\bsqualls?\b"),
+    ("snow-wind", "Blowing snow", r"\bblowing snow\b|\bblizzard( conditions)?\b"),
+    ("rain-mix", "Freezing rain", r"\bfreezing (rain|drizzle)\b|\bice pellets\b|\bice storm\b"),
+    ("rain-mix", "Mixed precip", r"\b(messy |wintry )?mix(ed|ture)? of precipitation\b|\bwintry mix\b"),
+    ("snow", "Snowfall", r"\b(heavy |significant )?snow(fall)?\b|\bflurries\b|\bwinter( storm| weather)?\b"),
+    ("flood", "Flooding", r"\b(coastal |flash )?flood(s|ing)?\b|\bstorm surge\b|\bhigh water\b"),
+    ("rain", "Heavy rain", r"\b(heavy )?rain(fall)?\b|\bdownpours?\b"),
+    ("snowflake", "Extreme cold", r"\b(extreme |arctic )?cold\b|\bwind ?chills?\b|\bfrostbite\b|\barctic\b"),
+    ("snowflake", "Frost", r"\bfrost\b|\bfreeze\b"),
+    ("hot", "Heat", r"\b(extreme )?heat\b|\bhumidex\b|\bhot\b"),
+    ("fog", "Fog", r"\b(dense |freezing )?fog\b"),
+    ("smoke", "Smoke", r"\bsmoke\b|\bair quality\b|\bwildfires?\b"),
+    ("wind", "Strong winds", r"\b(strong |high |damaging )?winds?\b|\bgales?\b|\bgusts?\b"),
+]
+# Only in an event name: in running text these are too loose to identify a
+# hazard ("a storm system will bring snow" is a snowfall statement).
+ALERT_NAME_ONLY = [
+    ("thunderstorm", "Storm", r"\bstorms?\b"),
+]
+
+
+def find_hazard(text, hazards=ALERT_HAZARDS):
+    """(glyph, label) of the first hazard named in text, or None."""
+    best = None
+    for glyph, label, pattern in hazards:
+        match = re.search(pattern, text or "", re.IGNORECASE)
+        if match:
+            key = (match.start(), -(match.end() - match.start()))
+            if best is None or key < best[0]:
+                best = (key, glyph, label)
+    return (best[1], best[2]) if best else None
+
+
+def alert_hazard(event, text=""):
+    """What an alert is about: (glyph, label, from_text), or None.
+
+    `from_text` is True when the event name was generic and the hazard came
+    from the alert's body — the caller then knows the headline alone would
+    not have said it.
+    """
+    found = find_hazard(event, ALERT_HAZARDS + ALERT_NAME_ONLY)
+    if found:
+        return found[0], found[1], False
+    found = find_hazard(text)
+    if found:
+        return found[0], found[1], True
+    return None
 
 
 def get_wind_direction(degrees):
@@ -981,6 +1060,18 @@ def parse_iso(value):
         return None
 
 
+ALERT_TEXT_CHARS = 600
+
+
+def alert_text(value):
+    """The opening of an alert's body, which is where the hazard is named.
+
+    Trimmed because it is cached with the alert and the payload, and the
+    rest is the long-form advice nobody reads off a panel.
+    """
+    return " ".join(str(value or "").split())[:ALERT_TEXT_CHARS]
+
+
 def _alert_ca(session, lat, lon, area):
     """Environment Canada, via the MSC GeoMet alerts collection.
 
@@ -1009,6 +1100,7 @@ def _alert_ca(session, lat, lon, area):
         alerts.append({
             "severity": kind if kind in SEVERITY_RANK else "advisory",
             "event": props.get("alert_name_en") or "Alert",
+            "text": alert_text(props.get("alert_text_en")),
             "expires": parse_iso(props.get("expiration_datetime")),
             "area": props.get("feature_name_en") or "",
         })
@@ -1033,6 +1125,7 @@ def _alert_us(session, lat, lon, area):
         alerts.append({
             "severity": cap_severity(props.get("severity")),
             "event": props.get("event") or "Alert",
+            "text": alert_text(props.get("description")),
             "expires": parse_iso(props.get("ends") or props.get("expires")),
             "area": props.get("areaDesc") or "",
         })
@@ -1106,6 +1199,7 @@ def _alert_uk(session, lat, lon, area):
         alerts.append({
             "severity": UK_COLOUR_SEVERITY.get(colour.lower(), "advisory"),
             "event": f"{hazard.strip()} warning",
+            "text": alert_text(item.findtext("description")),
             "expires": _uk_expiry(item.findtext("description") or ""),
             "area": (where or "").strip(),
         })
@@ -1400,7 +1494,15 @@ def select_concern(weather):
     # 1. Official alert. Also lights the beacon.
     alert = weather.get("alert")
     if alert:
-        clauses = []
+        event = alert.get("event") or "Weather alert"
+        hazard = alert_hazard(event, alert.get("text"))
+        headline, clauses = event, []
+        if hazard and hazard[2]:
+            # A generic name like `Special weather statement` says nothing
+            # from across the room, so the hazard its text names takes the
+            # headline and the name moves to the head of the sub-line.
+            headline = hazard[1]
+            clauses.append(alert_kind(event))
         if alert.get("expires"):
             clauses.append(f"until {hhmm(alert['expires'])}")
         if exact_clause:
@@ -1408,8 +1510,8 @@ def select_concern(weather):
         if alert.get("area"):
             clauses.append(str(alert["area"]).lower())
         return {
-            "glyph": alert_glyph(alert.get("event")),
-            "headline": sentence_case(alert.get("event") or "Weather alert"),
+            "glyph": WI[hazard[0]] if hazard else ALERT_MARK,
+            "headline": sentence_case(headline),
             "clauses": clauses,
         }
 
@@ -1578,6 +1680,15 @@ WORD_ABBREVIATIONS = {
     "kilometre": "km",
 }
 LEVEL_WORDS = ("warning", "watch", "advisory", "statement")
+
+
+def alert_kind(event):
+    """An alert's name for the sub-line: `special weather statement` ->
+    `weather statement`, through the same aliases the headline uses."""
+    name = " ".join((event or "").lower().split())
+    for long_form, replacement in EVENT_ALIASES.items():
+        name = name.replace(long_form, replacement.lower())
+    return name
 
 
 def shorten_headline(draw, headline, font, max_width, track=0.0):
@@ -2250,6 +2361,19 @@ SCENARIOS = {
                   ("rain", 10.0, 80), ("cloud", 10.0, 20)],
         "days": [("rain", 12.0), ("rain", 11.0), ("cloud", 13.0),
                  ("rain", 10.0), ("cloud", 14.0)],
+    },
+    "statement": {
+        "temp": -3.4, "feels": -9.1, "high": -2.0, "low": -8.0, "dew": -6.0,
+        "icon": "snow", "conditions": "snow showers",
+        "wind": 31.0, "rain": 0.0, "pressure": 1009.0, "daylight": "8h58",
+        "alert": {"severity": "advisory", "event": "special weather statement",
+                  "text": "Snow squalls continue tonight into Tuesday. "
+                          "Local snowfall amounts of 15 to 25 cm.",
+                  "area": "", "hours": 9},
+        "hours": [("snow", -4.0, 70), ("snow", -4.0, 80),
+                  ("snow", -5.0, 80), ("cloud", -6.0, 40)],
+        "days": [("snow", -2.0), ("snow", -4.0), ("cloud", -1.0),
+                 ("clear", 1.0), ("cloud", 3.0)],
     },
     "heat": {
         "temp": 33.4, "feels": 36.2, "high": 34.0, "low": 21.0, "dew": 20.0,

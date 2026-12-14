@@ -31,7 +31,7 @@ Times are always absolute. The panel can be 15 minutes stale, so "in 3h 25m" is 
 
 The panel can carry official government warnings. The Tempest API does not have them — alerting is a TempestOne feature, not part of the public API — so this is one extra request to a national weather service. It is entirely optional and off unless a feed is available for your location.
 
-When an alert is active the whole 800×210 hero fills with its severity colour, and the headline band shows the event name and when it expires.
+When an alert is active the left column fills with its severity colour, and the NEXT zone shows the event name and when it expires, beside a glyph for its hazard. A generically named alert such as a *Special weather statement* says nothing from across the room, so the panel reads the hazard from the alert's own text and leads with that — `Snow squalls`, with `weather statement · until 18:00` beneath it. If the text names no hazard it keeps the official name and shows an exclamation mark in a diamond, the mark Environment Canada uses on its own alert banners.
 
 | Level | Colour | Meaning |
 |-------|--------|---------|
@@ -420,7 +420,7 @@ venv/bin/python3 main.py --preview /tmp/panel.png
 venv/bin/python3 main.py --scenario storm --preview /tmp/storm.png
 ```
 
-`--scenario` renders from canned data instead of fetching — `quiet`, `storm`, `snow`, `rain` and `heat` — which is how to check the alert beacon, the temperature bands and the four-hour strip without waiting for the weather. It touches neither the network nor the panel.
+`--scenario` renders from canned data instead of fetching — `quiet`, `storm`, `snow`, `rain`, `heat` and `statement` — which is how to check the alert beacon, the temperature bands and the four-hour strip without waiting for the weather. It touches neither the network nor the panel.
 
 ---
 
